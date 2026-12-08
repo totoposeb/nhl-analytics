@@ -1,2 +1,113 @@
 # nhl-analytics
-NHL Analytics Project
+
+Pre-game win probabilities for NHL regular-season games. For each game, the model estimates the probability that the home team wins. It uses only what was known the day before: the results of earlier games.
+
+The project is deliberately simple:
+- public data from the NHL's API;
+- a handful of team-level features;
+- a logistic regression, compared with an Elo rating and with always backing the home team.
+
+## Results
+
+Results on the test season, 2025-26 (1,312 games). The test season was evaluated once, after the model had been chosen.
+
+| | Log loss | Brier score | Accuracy | ROC AUC |
+|---|---|---|---|---|
+| **Model** | **0.6856** | **0.2463** | **54.1%** | **0.568** |
+| Elo rating | 0.6902 | 0.2484 | 53.0% | 0.551 |
+| Home win rate | 0.6933 | 0.2501 | 52.2% | 0.500 |
+
+For log loss and Brier score, lower is better. *Home win rate* gives every game the same probability: the share of games the home team won in the seasons the final model was fitted on, train + validation (54.6%).
+
+- **Model vs. Elo:** the model's log loss is lower than Elo's by 0.0045, with a 95% bootstrap interval of 0.0005 to 0.0085.
+- **Hardest season:** 2025-26 was the hardest of the 11 seasons to predict, and Elo's log loss there was its worst. Teams were closer in strength than in recent seasons, 24.9% of games went past regulation, and home teams won only 52.2%.
+- **Validation seasons:** on 2023-24 and 2024-25 the same model reached 59.5% accuracy and a log loss of 0.6608.
+- **Confident predictions:** when the model gave its favorite 70% or more, the favorite won 69% of the time (45 games).
+
+## How it works
+
+**Data.** `src/download.py` saves, from the NHL's public API (`api-web.nhle.com`), the schedule and the boxscore of every regular-season game from 2015-16 to 2025-26: 13,512 games. The API is unofficial and undocumented, so `src/validate_raw.py` checks the download:
+- every game is there and its JSON is valid;
+- scores and shots are present;
+- the boxscores agree with the schedule;
+- the standings rebuilt from the games match the official final standings of every season.
+
+**Target.** `home_win` is 1 if the home team won, overtime and shootouts included.
+
+**Splits, by season.**
+
+| Split | Seasons | Games |
+|---|---|---|
+| Train | 2016-17, 2017-18, 2018-19, 2021-22, 2022-23 | 6,396 |
+| Validation | 2023-24, 2024-25 | 2,624 |
+| Test | 2025-26 | 1,312 |
+
+2015-16 and the shortened COVID seasons (2019-20 and 2020-21) are not in any split. Their games still update the team ratings.
+
+**Features** (`src/features.py`). Each team gets these features before every game:
+- an Elo rating (K = 10, home advantage of 30 points);
+- exponentially weighted averages over recent games (half-life of 40 games) of four statistics: win rate, goals for, goals against, and shot share (the team's share of the game's shots on goal);
+- rest days (capped at 5), and whether the game is the second of a back-to-back.
+
+At the start of each season every rating moves 30% of the way back to the league mean. Each feature appears three times: for the home team, for the away team, and as the difference between them.
+
+To avoid leakage, games are processed one day at a time. The features for all of a day's games are computed from the team states before that date; the states are then updated with that day's results. The tests check this: changing every result from a given date onward must not change any feature before that date.
+
+**Model** (`src/train.py`). There are two families of candidates:
+- logistic regression with 5 values of C, using either the differences only or all 21 features;
+- 8 small settings of scikit-learn's `HistGradientBoostingClassifier`.
+
+The candidate with the lowest log loss on validation wins: a logistic regression with C = 0.001 on the 7 difference features. It is refit on train + validation and saved to `models/model.joblib`. The test season is used only in the evaluation notebook.
+
+**Evaluation** (`notebooks/evaluate.ipynb`). The notebook covers:
+- metrics with bootstrap confidence intervals;
+- calibration;
+- accuracy by confidence;
+- results month by month;
+- why 2025-26 was harder;
+- what the model looks at;
+- example predictions, game by game.
+
+## Running it
+
+You need Python 3.12 and Poetry.
+
+```bash
+poetry install
+poetry run python src/download.py        # data/raw/, about 240 MB; if interrupted, run it again to resume
+poetry run python src/validate_raw.py    # --offline skips the comparison with the official standings
+poetry run python src/features.py        # writes data/processed/
+poetry run python src/train.py           # writes models/
+poetry run pytest                        # feature and leakage tests
+```
+
+Then open `notebooks/evaluate.ipynb`, select the project's Poetry environment as the kernel, and run all cells. In VS Code, cells sometimes stay pending right after the Jupyter extension is installed. If that happens, restart VS Code.
+
+`data/` and `models/` are generated by these scripts and are not tracked by git.
+
+## Project structure
+
+```
+src/
+  download.py        download the raw data from the NHL API
+  validate_raw.py    check the raw data
+  features.py        game table, pre-game features and splits
+  train.py           train, select and save the model
+notebooks/
+  evaluate.ipynb     evaluation on the test season
+tests/
+  test_features.py   feature and leakage tests
+data/                raw and processed data (generated)
+models/              trained model and validation results (generated)
+```
+
+## Data notes
+
+- **Shootout goals.** In a shootout the official final score gives the winner one extra goal. That goal is removed before computing goal features.
+- **Utah.** Utah (from 2024-25) has a new team id, but it took over Arizona's roster, so it continues Arizona's ratings.
+- **Home advantage.** Every game gets the home advantage. The API's neutral-site flag also marks outdoor games played in the home team's own city, so it is not used.
+- **Empty-net goal in overtime.** In one game (Vegas at Minnesota, 2024-03-30), Minnesota pulled its goalie in overtime and gave up an empty-net goal. Under NHL rules a team that does this forfeits the overtime-loss point, so the loss counts as a regulation loss in the standings. The standings check handles this game explicitly.
+
+## License
+
+[MIT](LICENSE)
